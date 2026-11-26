@@ -17,13 +17,29 @@
   </div>
   <div class="svc-grid">
     {% for svc in s.services %}
-    <article class="card svc-card">
+    <article class="card svc-card" id="svc-{{ svc.id }}">
       <header class="card-head">
         <h3>{{ svc.name }}</h3>
         <span class="badge badge-svc">Service</span>
+        {% if svc.drill %}<span class="badge badge-new">演练新建</span>{% else %}<span class="badge badge-old">初始样例</span>{% endif %}
       </header>
+      <p class="clusterip-line">
+        ClusterIP
+        <code class="cluster-ip">{{ svc.cluster_ip or '（未分配）' }}</code>
+        <a class="tiny api-link" href="{{ url_for('api_lookup_path', ip=svc.cluster_ip) if svc.cluster_ip else '#' }}">
+          GET /api/lookup/{{ svc.cluster_ip }} ↗
+        </a>
+      </p>
       <p class="selector-line">选择器（等值）：{{ label_chips(svc.selector) }}</p>
       <p class="note">{{ svc.note }}</p>
+
+      {% if svc.drill %}
+      <form method="post" action="{{ url_for('web_delete_service', service_id=svc.id) }}"
+            class="delete-svc-form"
+            onsubmit="return confirm('删除演练 Service {{ svc.name }}？其 ClusterIP {{ svc.cluster_ip }} 将被释放。');">
+        <button class="btn btn-small btn-danger-ghost" type="submit">🗑 删除该演练 Service（释放 {{ svc.cluster_ip }}）</button>
+      </form>
+      {% endif %}
 
       <div class="endpoint-head">
         就绪名单
@@ -65,10 +81,152 @@
   </div>
 </section>
 
-<!-- ============ 2. Pod 交接 ============ -->
+<!-- ============ 2. ClusterIP / 网段 IPAM ============ -->
+<section class="panel" id="ipam-panel">
+  <div class="panel-head">
+    <h2>② ClusterIP 与网段管理（IPv4 IPAM）</h2>
+    <span class="hint">
+      仅接受 /8 ~ /30 · 网段允许重叠 · 新建演练 Service 时从<strong>开放网段</strong>按需分配全局空闲 IP，
+      跳过每个所用网段的网络地址与广播地址（首尾），/8 也不会展开
+    </span>
+  </div>
+
+  <div class="ipam-grid">
+    <!-- 2.1 网段列表与操作 -->
+    <article class="card ip-blocks-card">
+      <header class="card-head">
+        <h3>IPv4 网段（{{ s.ip_blocks|length }}）</h3>
+        <span class="hint">停止分配只影响新 Service；撤除前检查现用 IP 是否仍被其他开放网段覆盖</span>
+      </header>
+
+      <form method="post" action="{{ url_for('web_add_ip_block') }}" class="add-block-form">
+        <input type="text" name="cidr" required placeholder="添加 CIDR，如 10.30.0.0/16 或 192.168.9.0/24"
+               pattern=".*\/([89]|[12][0-9]|30)\s*" title="需要 /8 到 /30 的 IPv4 CIDR" autocomplete="off">
+        <input type="text" name="note" placeholder="备注（可选）" maxlength="300">
+        <button class="btn btn-small btn-primary" type="submit">＋ 添加网段</button>
+      </form>
+
+      <ul class="block-list">
+        {% for b in s.ip_blocks %}
+        <li class="block-item block-{{ b.status }}">
+          <div class="block-main">
+            <div class="block-title-line">
+              <code class="cidr-text">{{ b.cidr }}</code>
+              {% if b.open %}
+                <span class="badge badge-ready">开放分配</span>
+              {% else %}
+                <span class="badge badge-warn">已停止分配</span>
+              {% endif %}
+              {% if b.seed %}<span class="badge badge-old">起始网段</span>{% endif %}
+              {% if b.removable %}
+                <span class="badge badge-ok">可安全撤除</span>
+              {% else %}
+                <span class="badge badge-danger">撤除被挡（{{ b.blockers|length }}）</span>
+              {% endif %}
+            </div>
+            <p class="tiny block-range">
+              可用范围 <code>{{ b.first_usable }}</code> ~ <code>{{ b.last_usable }}</code>
+              （{{ '{:,}'.format(b.usable_count) }} 个地址；首尾 <code>{{ b.network }}</code> / <code>{{ b.broadcast }}</code> 跳过）
+              · 本网段现用 <strong>{{ b.used_count }}</strong> 个 ClusterIP
+            </p>
+
+            {% if b.assignments %}
+            <ul class="block-assignments">
+              {% for a in b.assignments %}
+              <li>
+                <code class="cluster-ip">{{ a.cluster_ip }}</code>
+                <span class="pod-name">{{ a.service_name }}</span>
+                {% if a.covered_by_other_open %}
+                  <span class="badge badge-ok" title="其他开放网段：{{ a.other_open_cidrs|join('、') }}">
+                    撤除后仍被 {{ a.other_open_cidrs|join('、') }} 覆盖
+                  </span>
+                {% else %}
+                  <span class="badge badge-danger">无其他开放网段可用覆盖 → 挡住撤除</span>
+                {% endif %}
+              </li>
+              {% endfor %}
+            </ul>
+            {% endif %}
+
+            {% if not b.removable %}
+            <div class="blocker-box">
+              ⛔ 不能撤除：以下 Service 在本网段可用范围内的 ClusterIP，
+              <strong>不是任何其他“开放网段”的可用地址</strong>，撤除会使其失去网段覆盖：
+              <ul>
+                {% for x in b.blockers %}
+                <li><a href="#svc-{{ x.service_id }}"><strong>{{ x.service_name }}</strong>（<code>{{ x.cluster_ip }}</code>）</a></li>
+                {% endfor %}
+              </ul>
+              网段已保留。可添加覆盖这些 IP 的开放重叠网段，或删除对应演练 Service 后再试。
+            </div>
+            {% endif %}
+          </div>
+
+          <div class="block-actions">
+            {% if b.open %}
+            <form method="post" action="{{ url_for('web_stop_ip_block', block_id=b.id) }}">
+              <button class="btn btn-small btn-warn" type="submit">⏸ 停止分配</button>
+            </form>
+            {% else %}
+            <form method="post" action="{{ url_for('web_open_ip_block', block_id=b.id) }}">
+              <button class="btn btn-small btn-primary" type="submit">▶ 恢复开放</button>
+            </form>
+            {% endif %}
+            <form method="post" action="{{ url_for('web_remove_ip_block', block_id=b.id) }}"
+                  onsubmit="return confirm('尝试撤除网段 {{ b.cidr }}？若仍有 ClusterIP 不被其他开放网段覆盖，后端会拒绝并列出挡住操作的 Service。');">
+              <button class="btn btn-small btn-danger-ghost" type="submit">✂ 尝试撤除</button>
+            </form>
+          </div>
+        </li>
+        {% else %}
+        <li class="empty">还没有网段，请先添加 /8 ~ /30 的 IPv4 CIDR。</li>
+        {% endfor %}
+      </ul>
+    </article>
+
+    <!-- 2.2 新建演练 Service + ClusterIP 解析 -->
+    <div class="ipam-side">
+      <article class="card create-svc-card">
+        <header class="card-head"><h3>新建演练 Service</h3><span class="badge badge-svc">equality selector</span></header>
+        <form method="post" action="{{ url_for('web_create_service') }}" class="create-svc-form">
+          <label>名称（可选，留空自动生成）
+            <input type="text" name="name" maxlength="64" placeholder="如 shop-canary">
+          </label>
+          <label>从哪个网段分配（默认自动：依次使用所有开放网段）
+            <select name="block_id">
+              <option value="">自动选择开放网段（全局找空闲 IP）</option>
+              {% for b in s.ip_blocks if b.open %}
+              <option value="{{ b.id }}">{{ b.cidr }}（可用 {{ '{:,}'.format(b.usable_count - b.used_count) }} / {{ '{:,}'.format(b.usable_count) }}）</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label>等值标签选择器（key=value，多个用逗号/空格分隔，AND）
+            <input type="text" name="selector_text" required placeholder="app=shop  或  app=shop,release=green">
+          </label>
+          <p class="hint">
+            将从所有<strong>开放网段</strong>按添加顺序找全局空闲 IPv4；地址用尽时创建失败并红字提示。
+            试试 <code>app=shop</code>：新 ClusterIP 后会立即出现 4 个就绪后端。
+          </p>
+          <button class="btn btn-primary" type="submit">＋ 创建并分配 ClusterIP</button>
+        </form>
+      </article>
+
+      <article class="card lookup-card">
+        <header class="card-head"><h3>模拟 ClusterIP 查就绪后端</h3></header>
+        <form method="get" action="/api/lookup" class="lookup-form">
+          <input type="text" name="ip" placeholder="输入 ClusterIP，如 10.20.0.10" autocomplete="off">
+          <button class="btn btn-small" type="submit">GET /api/lookup</button>
+        </form>
+        <p class="hint">返回 JSON：该 IP 对应的 Service 与实时就绪 endpoints。停止分配 / 撤除网段后仍可查。</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 3. Pod 交接 ============ -->
 <section class="panel" id="handover-panel">
   <div class="panel-head">
-    <h2>② 选择一个就绪 Pod 交接给新 ReplicaSet</h2>
+    <h2>③ 选择一个就绪 Pod 交接给新 ReplicaSet</h2>
     <span class="hint">同一事务内：改标签/归属 · 旧组 desired−1 · 新组 desired+1；办不到则全部保留</span>
   </div>
 
@@ -138,15 +296,15 @@
               onclick="return confirm('确认交接选中的就绪 Pod？将联动修改标签、归属和两边期望副本数；失败会保留原状。');">
         🚚 执行交接（事务，失败自动保留原状）
       </button>
-      <span class="hint">提示：可先到 ④ 构造标签冲突目标，再在此处试跑“办不到”的交接。</span>
+      <span class="hint">提示：可先到 ⑤ 构造标签冲突目标，再在此处试跑“办不到”的交接。</span>
     </div>
   </form>
 </section>
 
-<!-- ============ 3. ReplicaSet 归属与计划 ============ -->
+<!-- ============ 4. ReplicaSet 归属与计划 ============ -->
 <section class="panel" id="plans">
   <div class="panel-head">
-    <h2>③ ReplicaSet：现有归属、期望数与副本增删计划</h2>
+    <h2>④ ReplicaSet：现有归属、期望数与副本增删计划</h2>
     <span class="hint">计划只记录“期望数 + 归属 UID 集合”依据，可稍后执行；交接使依据变化后，旧计划执行时会被退回</span>
   </div>
 
@@ -254,10 +412,10 @@
   </div>
 </section>
 
-<!-- ============ 4. 标签冲突演练 ============ -->
+<!-- ============ 5. 标签冲突演练 ============ -->
 <section class="panel">
   <div class="panel-head">
-    <h2>④ “办不到”演练：构造标签冲突</h2>
+    <h2>⑤ “办不到”演练：构造标签冲突</h2>
     <span class="hint">构造后到 ② 选择就绪 Pod 并把目标选为冲突组，观察拒绝原因与状态不变</span>
   </div>
   <div class="drill-actions">
@@ -272,10 +430,10 @@
   </div>
 </section>
 
-<!-- ============ 5. 交接记录 + 审计 ============ -->
+<!-- ============ 6. 交接记录 + 审计 ============ -->
 <section class="panel grid-two">
   <div>
-    <div class="panel-head"><h2>⑤ 交接记录</h2></div>
+    <div class="panel-head"><h2>⑥ 交接记录</h2></div>
     {% if s.handovers %}
     <ul class="timeline">
       {% for h in s.handovers %}

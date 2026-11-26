@@ -7,6 +7,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from .domain import parse_ipv4_address, parse_ipv4_cidr
+
 SCHEMA = """
 PRAGMA foreign_keys = ON;
 
@@ -29,11 +31,30 @@ CREATE TABLE IF NOT EXISTS pods (
 );
 
 CREATE TABLE IF NOT EXISTS services (
-    id            TEXT PRIMARY KEY,
-    name          TEXT NOT NULL UNIQUE,
-    selector_json TEXT NOT NULL,
-    note          TEXT NOT NULL DEFAULT ''
+    id              TEXT PRIMARY KEY,
+    name            TEXT NOT NULL UNIQUE,
+    selector_json   TEXT NOT NULL,
+    note            TEXT NOT NULL DEFAULT '',
+    cluster_ip      TEXT NOT NULL DEFAULT '',   -- 全局唯一的 IPv4 ClusterIP
+    cluster_ip_int  INTEGER NOT NULL DEFAULT 0, -- 整数形式，便于网段范围比较
+    drill           INTEGER NOT NULL DEFAULT 0  -- 1=页面新建的演练 Service，可删除并回收 IP
 );
+
+-- IPv4 网段池：允许互相重叠；status=open 才参与新分配，stopped 只停止新分配。
+CREATE TABLE IF NOT EXISTS ip_blocks (
+    id            TEXT PRIMARY KEY,
+    cidr          TEXT NOT NULL,
+    network_int   INTEGER NOT NULL,
+    broadcast_int INTEGER NOT NULL,
+    prefix_len    INTEGER NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open', -- open | stopped
+    seed          INTEGER NOT NULL DEFAULT 0,
+    note          TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- 注意：services.cluster_ip 的部分唯一索引在 _migrate() 中、
+-- 老库 ALTER TABLE 补列之后再创建，避免旧 schema 启动时“no such column”。
 
 CREATE TABLE IF NOT EXISTS handovers (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,6 +100,11 @@ RS_OLD = "rs-v1"
 RS_NEW = "rs-v2"
 SVC_SHOP = "svc-shop"
 
+# --- IPAM 起始样例：一个 /24 起始网段 + shop-svc 的固定 ClusterIP ----------
+BLOCK_SEED = "block-seed-10-20-0-0-24"
+SEED_BLOCK_CIDR = "10.20.0.0/24"
+SEED_SHOP_CLUSTER_IP = "10.20.0.10"
+
 UID_V1_READY_1 = "10000000-0000-4000-8000-000000000001"
 UID_V1_READY_2 = "10000000-0000-4000-8000-000000000002"
 UID_V1_NOTREADY_3 = "10000000-0000-4000-8000-000000000003"
@@ -92,14 +118,72 @@ CONFLICT_OVERLAP_RS = "rs-conflict-overlap"
 def connect(db_path: str | Path) -> sqlite3.Connection:
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(str(path))
+    # timeout 即 SQLite 忙等时长；配合 BEGIN IMMEDIATE 串行化并发分配/退役。
+    db = sqlite3.connect(str(path), timeout=15)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute("PRAGMA busy_timeout = 15000")
     return db
 
 
 def init_schema(db: sqlite3.Connection) -> None:
     db.executescript(SCHEMA)
+    _migrate(db)
+    db.commit()
+
+
+def _has_column(db: sqlite3.Connection, table: str, column: str) -> bool:
+    return any(row["name"] == column for row in db.execute(f"PRAGMA table_info({table})").fetchall())
+
+
+def _migrate(db: sqlite3.Connection) -> None:
+    """对旧版本 drill.db 做增量补列（CREATE TABLE IF NOT EXISTS 不会改老表）。"""
+    if not _has_column(db, "services", "cluster_ip"):
+        db.execute("ALTER TABLE services ADD COLUMN cluster_ip TEXT NOT NULL DEFAULT ''")
+    if not _has_column(db, "services", "cluster_ip_int"):
+        db.execute("ALTER TABLE services ADD COLUMN cluster_ip_int INTEGER NOT NULL DEFAULT 0")
+    if not _has_column(db, "services", "drill"):
+        db.execute("ALTER TABLE services ADD COLUMN drill INTEGER NOT NULL DEFAULT 0")
+    db.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_services_cluster_ip_unique"
+        " ON services(cluster_ip) WHERE cluster_ip <> ''"
+    )
+    # WAL 让并发读不阻塞写；网络卷/个别文件系统不支持时静默退回默认日志。
+    try:
+        db.execute("PRAGMA journal_mode = WAL")
+    except sqlite3.DatabaseError:
+        pass
+
+
+def seed_ipam_if_missing(db: sqlite3.Connection) -> None:
+    """老库升级时补上起始网段与样例 Service 的 ClusterIP。"""
+    from .domain import parse_ipv4_address, parse_ipv4_cidr
+
+    block_count = db.execute("SELECT COUNT(*) AS c FROM ip_blocks").fetchone()["c"]
+    if not block_count:
+        net = parse_ipv4_cidr(SEED_BLOCK_CIDR)
+        db.execute(
+            "INSERT INTO ip_blocks(id, cidr, network_int, broadcast_int, prefix_len,"
+            " status, seed, note) VALUES (?,?,?,?,?,'open',1,?)",
+            (
+                BLOCK_SEED,
+                net["cidr"],
+                net["network_int"],
+                net["broadcast_int"],
+                net["prefix_len"],
+                "起始网段：与样例 Service shop-svc 配套；可停止分配或撤除（撤除前会检查现用 IP 覆盖）",
+            ),
+        )
+
+    row = db.execute(
+        "SELECT cluster_ip FROM services WHERE id = ?", (SVC_SHOP,)
+    ).fetchone()
+    if row is not None and not row["cluster_ip"]:
+        ip_int = parse_ipv4_address(SEED_SHOP_CLUSTER_IP)
+        db.execute(
+            "UPDATE services SET cluster_ip = ?, cluster_ip_int = ? WHERE id = ?",
+            (SEED_SHOP_CLUSTER_IP, ip_int, SVC_SHOP),
+        )
     db.commit()
 
 
@@ -152,19 +236,41 @@ def _seed_data(db: sqlite3.Connection) -> None:
          for name, uid, labels, ready, rs_id in pods],
     )
 
+    shop_ip_int = parse_ipv4_address(SEED_SHOP_CLUSTER_IP)
     db.execute(
-        "INSERT INTO services(id, name, selector_json, note) VALUES (?,?,?,?)",
+        "INSERT INTO services(id, name, selector_json, note, cluster_ip, cluster_ip_int, drill)"
+        " VALUES (?,?,?,?,?,?,0)",
         (
             SVC_SHOP,
             "shop-svc",
             json.dumps({"app": "shop"}, ensure_ascii=False),
-            "原 Service：只用等值标签 app=shop 选择 Pod，就绪 Pod 才进入 endpoints 名单",
+            "原 Service：只用等值标签 app=shop 选择 Pod，就绪 Pod 才进入 endpoints 名单；"
+            f"ClusterIP 固定为 {SEED_SHOP_CLUSTER_IP}",
+            SEED_SHOP_CLUSTER_IP,
+            shop_ip_int,
+        ),
+    )
+
+    seed_net = parse_ipv4_cidr(SEED_BLOCK_CIDR)
+    db.execute(
+        "INSERT INTO ip_blocks(id, cidr, network_int, broadcast_int, prefix_len,"
+        " status, seed, note) VALUES (?,?,?,?,?,'open',1,?)",
+        (
+            BLOCK_SEED,
+            seed_net["cidr"],
+            seed_net["network_int"],
+            seed_net["broadcast_int"],
+            seed_net["prefix_len"],
+            "起始网段：与样例 Service shop-svc 配套；网段允许重叠",
         ),
     )
 
     db.execute(
         "INSERT INTO audit_log(ok, kind, message) VALUES (1, 'seed', ?)",
-        ("已载入初始样例：2 个 ReplicaSet、5 个 Pod（4 个就绪）、1 个 Service",),
+        (
+            "已载入初始样例：2 个 ReplicaSet、5 个 Pod（4 个就绪）、1 个 Service"
+            f"（ClusterIP {SEED_SHOP_CLUSTER_IP}）、起始网段 {SEED_BLOCK_CIDR}",
+        ),
     )
     db.commit()
 
@@ -185,6 +291,7 @@ def reset_to_seed(db: sqlite3.Connection) -> None:
         DROP TABLE IF EXISTS plans;
         DROP TABLE IF EXISTS handovers;
         DROP TABLE IF EXISTS services;
+        DROP TABLE IF EXISTS ip_blocks;
         DROP TABLE IF EXISTS pods;
         DROP TABLE IF EXISTS replicasets;
         """

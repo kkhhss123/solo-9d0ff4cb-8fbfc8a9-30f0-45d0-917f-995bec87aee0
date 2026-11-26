@@ -1,0 +1,15 @@
+============================= test session starts ==============================
+platform linux -- Python 3.11.2, pytest-9.2.0, pluggy-1.7.0
+rootdir: /workspace
+configfile: pytest.ini
+collected 30 items
+
+tests/test_ipam.py ..............................                        [100%]
+
+============================= slowest 5 durations ==============================
+0.70s call     tests/test_ipam.py::test_concurrent_creates_assign_each_ip_to_one_service
+0.61s call     tests/test_ipam.py::test_concurrent_create_and_retire_keeps_uniqueness_and_coverage
+0.46s call     tests/test_ipam.py::test_concurrent_disjoint_deletes_and_creates
+0.16s call     tests/test_ipam.py::test_web_ipam_form_flow_add_create_blocked_remove_delete
+0.11s setup    tests/test_ipam.py::test_concurrent_create_and_retire_keeps_uniqueness_and_coverage
+============================== 30 passed in 4.86s ==============================

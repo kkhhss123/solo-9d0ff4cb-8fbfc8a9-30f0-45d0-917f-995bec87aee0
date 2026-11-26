@@ -252,3 +252,68 @@ input[type=number] { width: 76px; }
   display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   color: var(--muted); font-size: 12.5px; padding-bottom: 28px;
 }
+
+/* ------------------------------------------------------------------ */
+/* ② IPAM：ClusterIP / 网段管理                                       */
+/* ------------------------------------------------------------------ */
+.ipam-grid {
+  display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(320px, .7fr);
+  gap: 16px; align-items: start;
+}
+.ipam-side { display: flex; flex-direction: column; gap: 16px; }
+@media (max-width: 1080px) { .ipam-grid { grid-template-columns: 1fr; } }
+
+.clusterip-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+.cluster-ip {
+  font-size: 13.5px; font-weight: 700; color: #1e3a8a;
+  background: #dbeafe; border: 1px solid #bfdbfe; border-radius: 6px; padding: 1px 8px;
+}
+.api-link { text-decoration: none; }
+.api-link:hover { text-decoration: underline; }
+.delete-svc-form { margin: 6px 0 2px; }
+
+.add-block-form {
+  display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+  background: #f9fafb; border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+  margin-bottom: 12px;
+}
+.add-block-form input[type=text]:first-child { flex: 1 1 280px; min-width: 220px; }
+.add-block-form input[type=text] {
+  border: 1px solid #d1d5db; border-radius: 8px; padding: 7px 10px; font: inherit; background: #fff;
+}
+.add-block-form input[name=note] { flex: 1 1 160px; min-width: 140px; }
+
+.block-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 10px; }
+.block-item {
+  display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  border: 1px solid var(--line); border-left: 4px solid var(--green);
+  border-radius: 10px; padding: 10px 12px; background: #fcfcfd;
+}
+.block-item.block-stopped { border-left-color: #d97706; background: #fffdf5; }
+.block-main { flex: 1 1 420px; min-width: 0; }
+.block-title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cidr-text { font-size: 15px; font-weight: 800; color: #111827; }
+.block-range { margin: 6px 0; }
+.block-actions { display: flex; flex-direction: column; gap: 6px; justify-content: flex-start; }
+.block-actions form { margin: 0; }
+.block-assignments { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.block-assignments li {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  background: #f3f4f6; border-radius: 7px; padding: 4px 8px; font-size: 12.5px;
+}
+.blocker-box {
+  margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+  background: var(--red-soft); border: 1px solid #fca5a5; color: #7f1d1d; font-size: 13px;
+}
+.blocker-box ul { margin: 6px 0; padding-left: 20px; }
+.blocker-box a { color: #991b1b; }
+
+.create-svc-form { display: flex; flex-direction: column; gap: 10px; }
+.create-svc-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: #374151; font-weight: 600; }
+.create-svc-form input[type=text] { width: 100%; }
+.create-svc-form select { min-width: 0; width: 100%; }
+.lookup-form { display: flex; gap: 8px; }
+.lookup-form input { flex: 1; min-width: 0; border: 1px solid #d1d5db; border-radius: 8px; padding: 7px 10px; font: inherit; }
+
+.badge-ok { background: var(--green-soft); color: var(--green); }
+
